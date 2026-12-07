@@ -50,7 +50,10 @@ export function saveSelection(selection: Selection) {
   return next;
 }
 
-const PendingFile = Schema.Struct({ metadata: Attachment, uri: Schema.String });
+export const PendingFile = Schema.Struct({
+  metadata: Attachment,
+  uri: Schema.String,
+});
 const Draft = Schema.Struct({
   id: Schema.String,
   text: Schema.String,
@@ -62,17 +65,73 @@ export type Draft = typeof Draft.Type;
 export type PendingFile = typeof PendingFile.Type;
 const pending = new Directory(Paths.document, "pending-files");
 let database: SQLiteDatabase | undefined;
-function draftsDatabase() {
+export function appDatabase() {
   if (!database) {
     database = openDatabaseSync("send-thing.sqlite");
-    database.execSync(
-      "PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, json TEXT NOT NULL);",
+    database.execSync(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS cached_sessions (host_id TEXT PRIMARY KEY, json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS cached_messages (
+        host_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (host_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS cached_messages_seq
+        ON cached_messages (host_id, group_id, sequence);
+      CREATE TABLE IF NOT EXISTS history_state (
+        host_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        has_more INTEGER NOT NULL,
+        bridge_to INTEGER,
+        bridge_before INTEGER,
+        PRIMARY KEY (host_id, group_id)
+      );
+      CREATE TABLE IF NOT EXISTS outbox (
+        host_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        json TEXT NOT NULL,
+        error TEXT,
+        PRIMARY KEY (host_id, message_id)
+      );
+      CREATE TABLE IF NOT EXISTS cached_previews (
+        host_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        link TEXT NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (host_id, message_id)
+      );
+      CREATE TABLE IF NOT EXISTS cached_images (
+        host_id TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        touched INTEGER NOT NULL,
+        PRIMARY KEY (host_id, file_id)
+      );
+    `);
+    const historyColumns = database.getAllSync<{ name: string }>(
+      "PRAGMA table_info(history_state)",
     );
-    database.execSync(
-      "CREATE TABLE IF NOT EXISTS preferences (key TEXT PRIMARY KEY, json TEXT NOT NULL);",
-    );
+    if (!historyColumns.some((column) => column.name === "bridge_to")) {
+      database.execSync(
+        "ALTER TABLE history_state ADD COLUMN bridge_to INTEGER",
+      );
+      database.execSync(
+        "ALTER TABLE history_state ADD COLUMN bridge_before INTEGER",
+      );
+    }
   }
   return database;
+}
+function draftsDatabase() {
+  return appDatabase();
 }
 
 export const profileStorage = {

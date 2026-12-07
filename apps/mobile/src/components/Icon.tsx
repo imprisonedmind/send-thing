@@ -19,6 +19,7 @@ import IconDeviceTablet from "@tabler/icons-react-native/IconDeviceTablet";
 import IconDeviceLaptop from "@tabler/icons-react-native/IconDeviceLaptop";
 import IconWifiOff from "@tabler/icons-react-native/IconWifiOff";
 import IconPlugConnectedX from "@tabler/icons-react-native/IconPlugConnectedX";
+import IconSearch from "@tabler/icons-react-native/IconSearch";
 import { useTheme } from "../ui.tsx";
 
 const icons = {
@@ -42,6 +43,7 @@ const icons = {
   phone: IconDeviceMobile,
   tablet: IconDeviceTablet,
   computer: IconDeviceLaptop,
+  search: IconSearch,
 };
 export type IconName = keyof typeof icons;
 export function Icon({

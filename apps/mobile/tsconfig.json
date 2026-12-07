@@ -1,5 +1,6 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "lib": ["ES2023", "DOM"], "types": ["react"] },
-  "include": ["src", "index.ts", "app.config.ts"]
+  "include": ["src", "index.ts", "app.config.ts"],
+  "exclude": ["src/**/*.test.ts"]
 }

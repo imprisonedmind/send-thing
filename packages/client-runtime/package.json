@@ -8,7 +8,8 @@
     "./react": "./src/react.ts",
     "./device-profile": "./src/device-profile.ts",
     "./connection-presentation": "./src/connection-presentation.ts",
-    "./chat-follow": "./src/chat-follow.ts"
+    "./chat-follow": "./src/chat-follow.ts",
+    "./history-cache": "./src/history-cache.ts"
   },
   "scripts": {
     "test": "node --test src/*.test.ts",

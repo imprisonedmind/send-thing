@@ -5,6 +5,7 @@ import {
   Pressable,
   ScrollView,
   StatusBar,
+  TextInput,
   useColorScheme,
   View,
 } from "react-native";
@@ -61,6 +62,8 @@ import { Icon } from "./components/Icon.tsx";
 import { ConnectionStatus } from "./components/ConnectionStatus.tsx";
 import { MenuView } from "@react-native-menu/menu";
 import { discoverHost } from "./discovery.ts";
+import { flushOutbox, rememberSession } from "./history-db.ts";
+import { useCachedSession } from "./use-local-history.ts";
 
 const Stack = createNativeStackNavigator<Routes>();
 const navigation = createNavigationContainerRef<Routes>();
@@ -114,6 +117,16 @@ export function App() {
   );
   const shareLock = useRef(false);
   const [pairingLink, setPairingLink] = useState<string | null>(null);
+  useEffect(() => {
+    if (!host.client || !host.session || host.status !== "online") return;
+    rememberSession(host.client.connection.hostId, host.session);
+  }, [host.client, host.session, host.status]);
+
+  useEffect(() => {
+    if (host.status !== "online" || !host.client) return;
+    void flushOutbox(host.client);
+  }, [host.status, host.client, host.revision]);
+
   useEffect(() => {
     const client = host.client;
     if (!client) return;
@@ -371,6 +384,62 @@ export function App() {
   );
 }
 
+function MessageSearch({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const theme = useTheme();
+  return (
+    <View
+      style={{
+        flex: 1,
+        minWidth: 96,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        height: 36,
+        paddingHorizontal: 10,
+        borderRadius: 12,
+        backgroundColor: theme.surface,
+        borderWidth: 1,
+        borderColor: theme.border,
+      }}
+    >
+      <Icon name="search" size={16} color={theme.muted} />
+      <TextInput
+        value={value}
+        onChangeText={onChange}
+        placeholder="Search"
+        placeholderTextColor={theme.muted}
+        accessibilityLabel="Search messages"
+        autoCapitalize="none"
+        autoCorrect={false}
+        returnKeyType="search"
+        style={{
+          flex: 1,
+          color: theme.text,
+          fontSize: 16,
+          fontFamily: "DMSans-Regular",
+          paddingVertical: 0,
+        }}
+      />
+      {value.length > 0 && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Clear search"
+          hitSlop={8}
+          onPress={() => onChange("")}
+        >
+          <Icon name="close" size={16} color={theme.muted} />
+        </Pressable>
+      )}
+    </View>
+  );
+}
+
 function HomeScreen({ navigation }: ScreenProps<"Home">) {
   const {
     connections,
@@ -384,9 +453,16 @@ function HomeScreen({ navigation }: ScreenProps<"Home">) {
   } = useApp();
   const theme = useTheme();
   const [error, setError] = useState<string | null>(null);
-  const group =
-    host.session?.groups.find((g) => g.id === selectedGroupId) ??
-    host.session?.groups[0];
+  const cached = useCachedSession(host.client?.connection.hostId);
+  const groups = host.session?.groups ?? cached?.groups ?? [];
+  const group = groups.find((g) => g.id === selectedGroupId) ?? groups[0];
+  const scope = `${host.client?.connection.hostId ?? ""}/${group?.id ?? ""}`;
+  const [searchScope, setSearchScope] = useState(scope);
+  const [query, setQuery] = useState("");
+  if (searchScope !== scope) {
+    setSearchScope(scope);
+    setQuery("");
+  }
   useEffect(() => {
     if (group && host.client && selectedGroupId !== group.id)
       selectGroup(host.client.connection.hostId, group.id);
@@ -397,7 +473,7 @@ function HomeScreen({ navigation }: ScreenProps<"Home">) {
       <MenuView
         shouldOpenOnLongPress={false}
         actions={[
-          ...(host.session?.groups ?? []).map((g) => ({
+          ...groups.map((g) => ({
             id: `group:${g.id}`,
             title: g.name,
             state: g.id === group?.id ? ("on" as const) : ("off" as const),
@@ -444,9 +520,9 @@ function HomeScreen({ navigation }: ScreenProps<"Home">) {
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 8,
+            gap: 4,
             minHeight: 44,
-            maxWidth: 250,
+            flexShrink: 1,
           }}
         >
           <AppText
@@ -483,12 +559,17 @@ function HomeScreen({ navigation }: ScreenProps<"Home">) {
         height: 54,
         flexDirection: "row",
         alignItems: "center",
-        justifyContent: "space-between",
-        paddingHorizontal: 16,
+        gap: 8,
+        paddingHorizontal: 12,
         backgroundColor: theme.header,
       }}
     >
-      {headerOptions.headerTitle()}
+      <View style={{ flexShrink: 1 }}>{headerOptions.headerTitle()}</View>
+      {group ? (
+        <MessageSearch value={query} onChange={setQuery} />
+      ) : (
+        <View style={{ flex: 1 }} />
+      )}
       {headerOptions.headerRight()}
     </View>
   );
@@ -499,6 +580,7 @@ function HomeScreen({ navigation }: ScreenProps<"Home">) {
         groupId={group.id}
         incoming={Boolean(incoming)}
         header={header}
+        query={query}
       />
     );
   if (host.client && host.status !== "online")
@@ -585,7 +667,7 @@ function HomeScreen({ navigation }: ScreenProps<"Home">) {
             Scan your computer’s group QR code to connect.
           </AppText>
         )}
-        {host.session && !host.session.groups.length && (
+        {host.session && !groups.length && (
           <AppText style={{ color: theme.muted }}>
             Ask the host to add this device to a group.
           </AppText>

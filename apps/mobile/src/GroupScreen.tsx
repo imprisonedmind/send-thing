@@ -17,13 +17,27 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Crypto from "expo-crypto";
 import { File } from "expo-file-system";
 import { fetch as expoFetch } from "expo/fetch";
-import { type Message } from "@send-thing/contracts";
-import { errorText } from "@send-thing/client-runtime/client";
-import { useHistory } from "@send-thing/client-runtime/react";
+import { type Device, type Message } from "@send-thing/contracts";
+import { errorText, type HostClient } from "@send-thing/client-runtime/client";
 import { useApp } from "./app-context.ts";
+import {
+  discardFailed,
+  enqueueOutbox,
+  flushOutbox,
+  outboxFailure,
+  rememberMessages,
+  requeueFailed,
+  type OutboxItem,
+} from "./history-db.ts";
+import {
+  useCachedSession,
+  useLocalHistory,
+  useOutbox,
+} from "./use-local-history.ts";
 import { AppText, Button, ErrorNotice, useTheme } from "./ui.tsx";
 import { Composer } from "./components/Composer.tsx";
 import { MessageRow } from "./components/MessageRow.tsx";
+import { messageMatches } from "./message-search.ts";
 import { pickAttachments, type AttachmentSource } from "./attachments.ts";
 import {
   emptyDraft,
@@ -38,10 +52,12 @@ export function GroupChat({
   groupId,
   incoming,
   header,
+  query,
 }: {
   groupId: string;
   incoming: boolean;
   header: ReactNode;
+  query: string;
 }) {
   const { host, setIncoming, setSending } = useApp();
   const theme = useTheme();
@@ -50,7 +66,10 @@ export function GroupChat({
   const [composerHeight, setComposerHeight] = useState(0);
   const bottomSpace =
     composerHeight + Math.max(0, keyboardHeight - insets.bottom);
-  const group = host.session?.groups.find((g) => g.id === groupId);
+  const cached = useCachedSession(host.client?.connection.hostId);
+  const group =
+    host.session?.groups.find((g) => g.id === groupId) ??
+    cached?.groups.find((g) => g.id === groupId);
   const key = incoming
     ? "incoming"
     : `${host.client?.connection.hostId}_${groupId}`;
@@ -60,26 +79,50 @@ export function GroupChat({
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
-  const history = useHistory(host.client, group?.id, host.revision);
-  const list = useRef<FlatList<Message>>(null);
+  const history = useLocalHistory(
+    host.client,
+    group?.id,
+    host.revision,
+    host.status === "online",
+  );
+  const outbox = useOutbox(host.client?.connection.hostId, group?.id);
+  const sender = selfDevice(
+    host.session?.device ?? cached?.device,
+    host.client,
+  );
+  const rows = transcriptRows(history.messages, outbox, sender);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const searching = query.trim().length > 0;
+  const visible = searching
+    ? rows.filter((row) => messageMatches(row, query))
+    : rows;
+  // Newest first, so an inverted list opens on the latest message. Chasing
+  // scrollToEnd walks every cell while its height is still being measured.
+  const displayed = visible.slice().reverse();
+  const showConnectionPill = rows.length > 0 && host.status !== "online";
+  const list = useRef<FlatList<TranscriptRow>>(null);
   const [follow] = useState(createChatFollow);
   const scrollGesture = useRef(false);
-  const listSize = useRef({ content: 0, viewport: 0 });
   const scrollFrame = useRef<number | null>(null);
   const scrollToLatest = useCallback(() => {
+    if (queryRef.current.trim()) return;
     if (scrollFrame.current !== null) return;
     scrollFrame.current = requestAnimationFrame(() => {
       scrollFrame.current = null;
-      const { content, viewport } = listSize.current;
-      if (!follow.active || viewport <= 0) return;
-      // FlatList.scrollToEnd estimates the last cell and excludes content
-      // padding. Use the measured extent, including composer/keyboard space.
-      list.current?.scrollToOffset({
-        offset: Math.max(0, content - viewport),
-        animated: false,
-      });
+      if (queryRef.current.trim() || !follow.active) return;
+      list.current?.scrollToOffset({ offset: 0, animated: false });
     });
   }, [follow]);
+  useEffect(() => {
+    if (query.trim()) {
+      follow.pause();
+      list.current?.scrollToOffset({ offset: 0, animated: false });
+      return;
+    }
+    follow.resume();
+    scrollToLatest();
+  }, [query, follow, scrollToLatest]);
   useEffect(
     () => () => {
       if (scrollFrame.current !== null)
@@ -87,11 +130,7 @@ export function GroupChat({
     },
     [],
   );
-  useEffect(scrollToLatest, [
-    history.messages.at(-1)?.id,
-    bottomSpace,
-    scrollToLatest,
-  ]);
+  useEffect(scrollToLatest, [rows.at(-1)?.id, bottomSpace, scrollToLatest]);
   const [headerHeight, setHeaderHeight] = useState(54);
   usePreventRemove(busy || picking, () =>
     setError("Finish attaching or sending before leaving the group."),
@@ -154,6 +193,28 @@ export function GroupChat({
       setSending(false);
     }
   }
+  function queueSend() {
+    if (!host.client || !group) return;
+    const item: OutboxItem = {
+      hostId: host.client.connection.hostId,
+      groupId: group.id,
+      id: draft.id,
+      text: draft.text,
+      files: draft.files,
+      createdAt: new Date().toISOString(),
+      error: null,
+    };
+    enqueueOutbox(item);
+    removeDraft(key);
+    setDraft({
+      ...emptyDraft(),
+      destination: `${host.client.connection.hostId}_${group.id}`,
+    });
+    follow.resume();
+    scrollToLatest();
+    if (incoming) setIncoming(null);
+    if (host.status === "online") void flushOutbox(host.client);
+  }
   async function send() {
     if (
       !host.client ||
@@ -164,6 +225,14 @@ export function GroupChat({
       (!draft.text.trim() && !draft.files.length)
     )
       return;
+    if (host.status !== "online") {
+      try {
+        queueSend();
+      } catch (reason) {
+        setError(errorText(reason));
+      }
+      return;
+    }
     setBusy(true);
     setSending(true);
     setError(null);
@@ -178,11 +247,12 @@ export function GroupChat({
         );
       }
       setProgress("Sending…");
-      await host.client.send(group.id, {
+      const message = await host.client.send(group.id, {
         id: draft.id,
         text: draft.text,
         attachmentIds: draft.files.map((file) => file.metadata.id),
       });
+      rememberMessages(host.client.connection.hostId, group.id, [message]);
       removeDraft(key);
       const completedFiles = draft.files;
       setDraft({
@@ -191,11 +261,17 @@ export function GroupChat({
       });
       follow.resume();
       scrollToLatest();
-      history.refresh();
       removePendingFiles(completedFiles);
       if (incoming) setIncoming(null);
-    } catch (error) {
-      setError(errorText(error));
+    } catch (reason) {
+      if (outboxFailure(reason) === "retry") {
+        try {
+          queueSend();
+          setError(null);
+        } catch (queueError) {
+          setError(errorText(queueError));
+        }
+      } else setError(errorText(reason));
     } finally {
       setBusy(false);
       setSending(false);
@@ -227,15 +303,26 @@ export function GroupChat({
       >
         <FlatList
           ref={list}
+          inverted={displayed.length > 0}
           style={{ flex: 1 }}
-          data={history.messages as Message[]}
+          data={displayed}
           keyExtractor={(message) => message.id}
-          contentContainerStyle={{
-            paddingHorizontal: 10,
-            paddingBottom: bottomSpace + 12,
-            paddingTop: 4,
-            flexGrow: 1,
-          }}
+          contentContainerStyle={
+            displayed.length > 0
+              ? {
+                  paddingHorizontal: 10,
+                  // The inverted content start is the visual bottom, above the composer.
+                  paddingTop: bottomSpace + 12,
+                  paddingBottom: 4,
+                  flexGrow: 1,
+                }
+              : {
+                  paddingHorizontal: 10,
+                  paddingBottom: bottomSpace + 12,
+                  paddingTop: 4,
+                  flexGrow: 1,
+                }
+          }
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
           scrollIndicatorInsets={{ top: insets.top, bottom: bottomSpace }}
@@ -253,29 +340,26 @@ export function GroupChat({
             scrollGesture.current = false;
           }}
           onScroll={(event) => {
+            if (queryRef.current.trim()) return;
             const { contentOffset, contentSize, layoutMeasurement } =
               event.nativeEvent;
+            const max = Math.max(
+              0,
+              contentSize.height - layoutMeasurement.height,
+            );
             follow.onScroll(
-              contentOffset.y,
+              max - contentOffset.y,
               contentSize.height,
               layoutMeasurement.height,
               scrollGesture.current,
             );
           }}
           scrollEventThrottle={16}
-          onContentSizeChange={(_width, height) => {
-            listSize.current.content = height;
-            scrollToLatest();
-          }}
-          onLayout={({ nativeEvent }) => {
-            listSize.current.viewport = nativeEvent.layout.height;
-            scrollToLatest();
-          }}
-          ListHeaderComponent={
+          ListFooterComponent={
             history.hasMore ? (
               <Button
                 label="Earlier messages"
-                busy={history.loading}
+                busy={history.loadingMore}
                 onPress={() => {
                   follow.pause();
                   void history.loadMore();
@@ -284,7 +368,21 @@ export function GroupChat({
             ) : undefined
           }
           ListEmptyComponent={
-            host.status !== "online" ? (
+            searching && (rows.length > 0 || host.status === "online") ? (
+              <AppText
+                style={{
+                  color: theme.muted,
+                  textAlign: "center",
+                  marginTop: 30,
+                }}
+              >
+                {rows.length === 0 && history.syncing
+                  ? "Loading messages…"
+                  : history.hasMore
+                    ? "No messages on this phone match."
+                    : "No messages match."}
+              </AppText>
+            ) : host.status !== "online" ? (
               <ConnectionStatus
                 host={host}
                 label={host.client.connection.label}
@@ -298,7 +396,7 @@ export function GroupChat({
                   marginTop: 30,
                 }}
               >
-                {history.loading
+                {history.syncing
                   ? "Loading messages…"
                   : "Send a message or attach a file."}
               </AppText>
@@ -307,12 +405,33 @@ export function GroupChat({
           renderItem={({ item, index }) => (
             <MessageRow
               message={item}
-              previous={history.messages[index - 1]}
-              own={item.sender.id === host.session?.device.id}
+              previous={displayed[index + 1]}
+              own={item.pending || item.sender.id === sender?.id}
               client={host.client!}
+              localUris={item.localUris}
+              pendingLabel={item.pendingLabel}
             />
           )}
         />
+        {showConnectionPill && (
+          <View
+            pointerEvents="box-none"
+            style={{
+              position: "absolute",
+              top: 10,
+              left: 16,
+              right: 16,
+              alignItems: "center",
+            }}
+          >
+            <ConnectionStatus
+              compact
+              host={host}
+              label={host.client.connection.label}
+              onRetry={() => host.client?.reconnect()}
+            />
+          </View>
+        )}
       </View>
       <View
         style={{
@@ -348,17 +467,26 @@ export function GroupChat({
             gap: 8,
           }}
         >
-          {history.messages.length > 0 && (
-            <ConnectionStatus
-              compact
-              host={host}
-              label={host.client.connection.label}
-              onRetry={() => host.client?.reconnect()}
-            />
+          <ErrorNotice error={error ?? history.error} />
+          {outbox.some((item) => item.error) && host.client && group && (
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <Button
+                label="Retry unsent"
+                disabled={busy}
+                onPress={() => {
+                  requeueFailed(host.client!.connection.hostId, group.id);
+                  if (host.status === "online") void flushOutbox(host.client!);
+                }}
+              />
+              <Button
+                label="Discard unsent"
+                disabled={busy}
+                onPress={() => {
+                  discardFailed(host.client!.connection.hostId, group.id);
+                }}
+              />
+            </View>
           )}
-          <ErrorNotice
-            error={error ?? (host.status === "online" ? history.error : null)}
-          />
           {incoming && (
             <Button
               label="Discard incoming share"
@@ -387,10 +515,7 @@ export function GroupChat({
             files={draft.files}
             disabled={busy || picking || !loaded}
             sending={busy}
-            canSend={
-              host.status === "online" &&
-              Boolean(draft.text.trim() || draft.files.length)
-            }
+            canSend={Boolean(draft.text.trim() || draft.files.length)}
             onChangeText={(text) =>
               update({ ...draft, id: Crypto.randomUUID(), text })
             }
@@ -416,4 +541,51 @@ export function GroupChat({
       </KeyboardStickyView>
     </View>
   );
+}
+
+type TranscriptRow = Message & {
+  pending?: boolean;
+  pendingLabel?: string;
+  localUris?: Record<string, string>;
+};
+
+function selfDevice(
+  device: Device | undefined,
+  client: HostClient | null,
+): Device | null {
+  if (device) return device;
+  if (!client) return null;
+  return {
+    id: client.connection.deviceId ?? "local-device-sender",
+    name: "This phone",
+    kind: "phone",
+    avatar: null,
+  };
+}
+
+function transcriptRows(
+  messages: readonly Message[],
+  outbox: readonly OutboxItem[],
+  sender: Device | null,
+): TranscriptRow[] {
+  const known = new Set(messages.map((message) => message.id));
+  const pending: TranscriptRow[] = [];
+  for (const item of outbox) {
+    if (known.has(item.id) || !sender) continue;
+    pending.push({
+      id: item.id,
+      sequence: 0,
+      groupId: item.groupId,
+      sender,
+      text: item.text,
+      attachments: item.files.map((file) => file.metadata),
+      createdAt: item.createdAt,
+      pending: true,
+      pendingLabel: item.error ?? "Waiting to send",
+      localUris: Object.fromEntries(
+        item.files.map((file) => [file.metadata.id, file.uri]),
+      ),
+    });
+  }
+  return [...messages, ...pending];
 }
