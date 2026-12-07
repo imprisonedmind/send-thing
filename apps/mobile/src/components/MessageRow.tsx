@@ -20,6 +20,11 @@ import {
 } from "@send-thing/client-runtime/client";
 import { AppText, ErrorNotice, useTheme } from "../ui.tsx";
 import { Icon } from "./Icon.tsx";
+import {
+  cachedImageUri,
+  ensureCachedImage,
+  touchCachedImage,
+} from "../image-cache.ts";
 import { saveAttachment, SavePermissionError } from "../save-attachment.ts";
 import { LinkPreview } from "./LinkPreview.tsx";
 
@@ -32,11 +37,15 @@ export function MessageRow({
   previous,
   own,
   client,
+  localUris,
+  pendingLabel,
 }: {
   message: Message;
   previous?: Message;
   own: boolean;
   client: HostClient;
+  localUris?: Readonly<Record<string, string>>;
+  pendingLabel?: string | null;
 }) {
   const theme = useTheme();
   const { width } = useWindowDimensions();
@@ -130,6 +139,7 @@ export function MessageRow({
             key={file.id}
             file={file}
             client={client}
+            localUri={localUris?.[file.id]}
             width={bubbleWidth - 8}
             time={
               overlayTime && index === message.attachments.length - 1
@@ -159,6 +169,18 @@ export function MessageRow({
             {time}
           </AppText>
         )}
+        {pendingLabel && (
+          <AppText
+            style={{
+              marginHorizontal: media ? 6 : 0,
+              fontSize: 11,
+              lineHeight: 15,
+              color: theme.muted,
+            }}
+          >
+            {pendingLabel}
+          </AppText>
+        )}
       </View>
     </View>
   );
@@ -167,11 +189,13 @@ export function MessageRow({
 function AttachmentTile({
   file,
   client,
+  localUri,
   width,
   time,
 }: {
   file: Attachment;
   client: HostClient;
+  localUri?: string;
   width: number;
   time?: string;
 }) {
@@ -184,6 +208,7 @@ function AttachmentTile({
   const [needsSettings, setNeedsSettings] = useState(false);
   const saving = useRef(false);
   const media = isImage(file) || isVideo(file);
+  const imageSource = useCachedImageSource(client, file, localUri);
   useEffect(() => {
     if (!saved) return;
     const timeout = setTimeout(() => setSaved(null), 3000);
@@ -206,10 +231,6 @@ function AttachmentTile({
       saving.current = false;
     }
   }
-  const source = {
-    uri: client.fileUrl(file.id),
-    headers: client.fileHeaders(),
-  };
   return (
     <>
       {media ? (
@@ -228,21 +249,30 @@ function AttachmentTile({
             }}
           >
             {isImage(file) ? (
-              <Image
-                source={source}
-                resizeMode="cover"
-                style={{ width: "100%", height: "100%" }}
-                onLoad={({ nativeEvent }) => {
-                  const s = nativeEvent.source;
-                  if (s.height > 0)
-                    setRatio(Math.max(0.65, Math.min(1.8, s.width / s.height)));
-                }}
-                onError={() =>
-                  setError("Could not load image. Tap to retry fullscreen.")
-                }
-              />
+              imageSource && (
+                <Image
+                  source={imageSource}
+                  resizeMode="cover"
+                  style={{ width: "100%", height: "100%" }}
+                  onLoad={({ nativeEvent }) => {
+                    const s = nativeEvent.source;
+                    if (s.height > 0)
+                      setRatio(
+                        Math.max(0.65, Math.min(1.8, s.width / s.height)),
+                      );
+                  }}
+                  onError={() =>
+                    setError("Could not load image. Tap to retry fullscreen.")
+                  }
+                />
+              )
             ) : (
-              <VideoContent client={client} file={file} preview />
+              <VideoContent
+                client={client}
+                file={file}
+                localUri={localUri}
+                preview
+              />
             )}
             {isVideo(file) && (
               <View
@@ -287,37 +317,41 @@ function AttachmentTile({
               </AppText>
             </View>
           )}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Save ${file.name}`}
-            accessibilityState={{ busy, disabled: busy }}
-            disabled={busy}
-            onPress={() => void save()}
-            style={{
-              position: "absolute",
-              top: 6,
-              right: 6,
-              width: 44,
-              height: 44,
-              borderRadius: 10,
-              backgroundColor: "#0009",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            {busy ? (
-              <ActivityIndicator color="#fff" />
-            ) : (
-              <Icon name={saved ? "check" : "down"} size={22} color="#fff" />
-            )}
-          </Pressable>
+          {!localUri && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Save ${file.name}`}
+              accessibilityState={{ busy, disabled: busy }}
+              disabled={busy}
+              onPress={() => void save()}
+              style={{
+                position: "absolute",
+                top: 6,
+                right: 6,
+                width: 44,
+                height: 44,
+                borderRadius: 10,
+                backgroundColor: "#0009",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {busy ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <Icon name={saved ? "check" : "down"} size={22} color="#fff" />
+              )}
+            </Pressable>
+          )}
         </View>
       ) : (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Save ${file.name}`}
-          disabled={busy}
-          onPress={() => void save()}
+          accessibilityLabel={localUri ? file.name : `Save ${file.name}`}
+          disabled={busy || Boolean(localUri)}
+          onPress={() => {
+            if (!localUri) void save();
+          }}
           style={{
             flexDirection: "row",
             alignItems: "center",
@@ -336,7 +370,7 @@ function AttachmentTile({
               {formatBytes(file.size)}
             </AppText>
           </View>
-          {busy ? (
+          {localUri ? null : busy ? (
             <ActivityIndicator color={theme.muted} />
           ) : (
             <Icon name="down" size={18} />
@@ -394,8 +428,10 @@ function AttachmentTile({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Save media"
-                disabled={busy}
-                onPress={() => void save()}
+                disabled={busy || Boolean(localUri)}
+                onPress={() => {
+                  if (!localUri) void save();
+                }}
                 style={{ padding: 12 }}
               >
                 {busy ? (
@@ -410,14 +446,16 @@ function AttachmentTile({
               </Pressable>
             </View>
             {isVideo(file) ? (
-              <VideoContent client={client} file={file} />
+              <VideoContent client={client} file={file} localUri={localUri} />
             ) : (
-              <Image
-                source={source}
-                resizeMode="contain"
-                style={{ width: "100%", flex: 1 }}
-                onError={() => setError("Could not load this image.")}
-              />
+              imageSource && (
+                <Image
+                  source={imageSource}
+                  resizeMode="contain"
+                  style={{ width: "100%", flex: 1 }}
+                  onError={() => setError("Could not load this image.")}
+                />
+              )
             )}
             <View style={{ paddingHorizontal: 16 }}>
               <ErrorNotice error={error} />
@@ -448,21 +486,69 @@ function AttachmentTile({
   );
 }
 
+function useCachedImageSource(
+  client: HostClient,
+  file: Attachment,
+  localUri: string | undefined,
+) {
+  const hostId = client.connection.hostId;
+  const image = isImage(file);
+  const [uri, setUri] = useState<string | null>(() =>
+    image && !localUri ? cachedImageUri(hostId, file.id, file.size) : null,
+  );
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!image || localUri) return;
+    const existing = cachedImageUri(hostId, file.id, file.size);
+    if (existing) {
+      setUri(existing);
+      touchCachedImage(hostId, file.id);
+      return;
+    }
+    let cancelled = false;
+    void ensureCachedImage(client, file).then((next) => {
+      if (cancelled) return;
+      if (next) setUri(next);
+      else setFailed(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, file.id, file.mime, file.size, hostId, image, localUri]);
+  if (localUri) return { uri: localUri };
+  if (!image) {
+    return {
+      uri: client.fileUrl(file.id),
+      headers: client.fileHeaders(),
+    };
+  }
+  if (uri) return { uri };
+  if (!failed) return null;
+  return {
+    uri: client.fileUrl(file.id),
+    headers: client.fileHeaders(),
+  };
+}
+
 function VideoContent({
   file,
   client,
+  localUri,
   preview = false,
 }: {
   file: Attachment;
   client: HostClient;
+  localUri?: string;
   preview?: boolean;
 }) {
   const player = useVideoPlayer(
-    {
-      uri: client.fileUrl(file.id),
-      headers: client.fileHeaders(),
-      contentType: "progressive",
-    },
+    localUri
+      ? { uri: localUri, contentType: "progressive" as const }
+      : {
+          uri: client.fileUrl(file.id),
+          headers: client.fileHeaders(),
+          contentType: "progressive" as const,
+        },
     (player) => {
       player.muted = preview;
     },

@@ -1,14 +1,22 @@
-import { useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Image, Linking, Pressable, View } from "react-native";
 import type { Message } from "@send-thing/contracts";
 import type { HostClient } from "@send-thing/client-runtime/client";
 import { errorText } from "@send-thing/client-runtime/client";
-import { useLinkPreview } from "@send-thing/client-runtime/react";
 import { AppText, ErrorNotice, useTheme } from "../ui.tsx";
 import { Icon } from "./Icon.tsx";
 import { MenuView } from "@react-native-menu/menu";
 import * as Clipboard from "expo-clipboard";
-import { visibleMessageLinks, messageLinks } from "@send-thing/contracts/links";
+import {
+  firstLink,
+  visibleMessageLinks,
+  messageLinks,
+} from "@send-thing/contracts/links";
+import {
+  readCachedPreview,
+  rememberPreview,
+  subscribePreviews,
+} from "../preview-cache.ts";
 
 export function LinkPreview({
   client,
@@ -21,7 +29,7 @@ export function LinkPreview({
   width: number;
   media: boolean;
 }) {
-  const preview = useLinkPreview(
+  const preview = useStoredLinkPreview(
     client,
     message.groupId,
     message.id,
@@ -168,3 +176,37 @@ export function LinkPreview({
     </View>
   );
 }
+
+function useStoredLinkPreview(
+  client: HostClient,
+  groupId: string,
+  messageId: string,
+  text: string,
+) {
+  const link = firstLink(text);
+  const hostId = client.connection.hostId;
+  const hit = useSyncExternalStore(subscribePreviews, () =>
+    link ? readCachedPreview(hostId, messageId, link) : nonePreview,
+  );
+  const status = useSyncExternalStore(
+    client.subscribe,
+    () => client.getSnapshot().status,
+  );
+  useEffect(() => {
+    if (!link || hit.kind !== "unknown" || status !== "online") return;
+    const controller = new AbortController();
+    void client
+      .linkPreview(groupId, messageId, controller.signal)
+      .then((value) => {
+        if (!controller.signal.aborted)
+          rememberPreview(hostId, messageId, link, value);
+      })
+      .catch(() => {
+        // Keep the miss uncached so the next connection can try again.
+      });
+    return () => controller.abort();
+  }, [client, groupId, messageId, link, hit.kind, status, hostId]);
+  return hit.kind === "ready" ? hit.preview : null;
+}
+
+const nonePreview = { kind: "none" as const };

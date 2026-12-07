@@ -46,14 +46,14 @@ export function ConnectionStatus({
         disabled={!state.canRetry}
         onPress={onRetry}
         style={{
-          minHeight: 44,
+          minHeight: 36,
           alignSelf: "center",
           maxWidth: "100%",
           flexDirection: "row",
           alignItems: "center",
           gap: 8,
           paddingHorizontal: 16,
-          borderRadius: 24,
+          borderRadius: 18,
           backgroundColor: theme.surface,
         }}
       >
